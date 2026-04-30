@@ -26,6 +26,7 @@ class WeatherController extends Controller
         $visual = $weatherService->visualFromWeatherCode($weatherCode);
 
         $hourlyIndex = $weatherService->findHourlyIndex($forecast);
+        $forecastStartIndex = $weatherService->findHourlyForecastStartIndex($forecast);
         $timezone = (string) Arr::get($forecast, 'timezone', config('weather.open_meteo.timezone', 'Asia/Jakarta'));
 
         $temperature = Arr::get($current, 'temperature_2m') ?? Arr::get($current, 'temperature');
@@ -52,7 +53,7 @@ class WeatherController extends Controller
 
         // 1) Status Jemur: rain 3 jam ke depan = 0
         $hourlyRain = Arr::get($forecast, 'hourly.rain', []);
-        $startIndex = $hourlyIndex ?? 0;
+        $startIndex = $forecastStartIndex ?? $hourlyIndex ?? 0;
         $next3HoursRain = is_array($hourlyRain) ? array_slice($hourlyRain, $startIndex, 3) : [];
 
         $jemurAman = count($next3HoursRain) > 0

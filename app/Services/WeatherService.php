@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use Carbon\CarbonImmutable;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
@@ -131,14 +132,23 @@ class WeatherService
     }
 
     /**
-     * Cari index waktu (hourly) terdekat dengan current.time.
+     * Cari index waktu (hourly) yang merepresentasikan "kondisi saat ini".
+     *
+     * Catatan:
+     * - Open-Meteo hourly.time biasanya per jam (menit = 00)
+     * - current.time kadang mengandung menit (mis. 17:15)
+     *
+     * Untuk menjaga agar suhu/kelembapan/angin tidak terlihat "geser", index ini
+     * dipetakan ke jam berjalan (floor ke startOfHour) bila tidak ada exact match.
      */
     public function findHourlyIndex(array $forecast): ?int
     {
         $hourlyTimes = Arr::get($forecast, 'hourly.time', []);
         $currentTime = Arr::get($forecast, 'current.time') ?? Arr::get($forecast, 'current_weather.time');
 
-        if (!is_array($hourlyTimes) || $currentTime === null) {
+        $timezone = (string) Arr::get($forecast, 'timezone', config('weather.open_meteo.timezone', 'Asia/Jakarta'));
+
+        if (!is_array($hourlyTimes) || !is_string($currentTime) || $currentTime === '') {
             return null;
         }
 
@@ -147,7 +157,118 @@ class WeatherService
             return (int) $index;
         }
 
+        try {
+            $current = CarbonImmutable::parse($currentTime, $timezone);
+        } catch (\Throwable) {
+            return null;
+        }
+
+        $target = $current->startOfHour();
+
+        $candidateIso = $target->format('Y-m-d\\TH:i');
+        $index = array_search($candidateIso, $hourlyTimes, true);
+        if ($index !== false) {
+            return (int) $index;
+        }
+
+        // Fallback: cari waktu hourly terakhir yang <= target. Jika tidak ada, ambil yang pertama >= target.
+        $bestBeforeIndex = null;
+        $bestBeforeTime = null;
+
+        $bestAfterIndex = null;
+        $bestAfterTime = null;
+
+        foreach ($hourlyTimes as $i => $timeIso) {
+            if (!is_string($timeIso) || $timeIso === '') {
+                continue;
+            }
+
+            try {
+                $t = CarbonImmutable::parse($timeIso, $timezone);
+            } catch (\Throwable) {
+                continue;
+            }
+
+            if ($t->lessThanOrEqualTo($target)) {
+                if ($bestBeforeTime === null || $t->greaterThan($bestBeforeTime)) {
+                    $bestBeforeTime = $t;
+                    $bestBeforeIndex = (int) $i;
+                }
+            } else {
+                if ($bestAfterTime === null || $t->lessThan($bestAfterTime)) {
+                    $bestAfterTime = $t;
+                    $bestAfterIndex = (int) $i;
+                }
+            }
+        }
+
+        if ($bestBeforeIndex !== null) {
+            return $bestBeforeIndex;
+        }
+
+        if ($bestAfterIndex !== null) {
+            return $bestAfterIndex;
+        }
+
         return null;
+    }
+
+    /**
+     * Index awal untuk prakiraan "ke depan".
+     *
+     * Bila current.time memiliki menit (mis. 17:15), maka prakiraan dimulai dari jam berikutnya (18:00).
+     * Bila current.time tepat di jam (17:00), maka dimulai dari jam tersebut.
+     */
+    public function findHourlyForecastStartIndex(array $forecast): ?int
+    {
+        $hourlyTimes = Arr::get($forecast, 'hourly.time', []);
+        $currentTime = Arr::get($forecast, 'current.time') ?? Arr::get($forecast, 'current_weather.time');
+
+        $timezone = (string) Arr::get($forecast, 'timezone', config('weather.open_meteo.timezone', 'Asia/Jakarta'));
+
+        if (!is_array($hourlyTimes) || !is_string($currentTime) || $currentTime === '') {
+            return null;
+        }
+
+        try {
+            $current = CarbonImmutable::parse($currentTime, $timezone);
+        } catch (\Throwable) {
+            return null;
+        }
+
+        $target = ($current->minute > 0 || $current->second > 0)
+            ? $current->addHour()->startOfHour()
+            : $current->startOfHour();
+
+        $candidateIso = $target->format('Y-m-d\\TH:i');
+        $index = array_search($candidateIso, $hourlyTimes, true);
+        if ($index !== false) {
+            return (int) $index;
+        }
+
+        $bestAfterIndex = null;
+        $bestAfterTime = null;
+
+        foreach ($hourlyTimes as $i => $timeIso) {
+            if (!is_string($timeIso) || $timeIso === '') {
+                continue;
+            }
+
+            try {
+                $t = CarbonImmutable::parse($timeIso, $timezone);
+            } catch (\Throwable) {
+                continue;
+            }
+
+            if ($t->greaterThanOrEqualTo($target)) {
+                if ($bestAfterTime === null || $t->lessThan($bestAfterTime)) {
+                    $bestAfterTime = $t;
+                    $bestAfterIndex = (int) $i;
+                }
+            }
+        }
+
+        return $bestAfterIndex;
     }
 
     private function cacheKey(
